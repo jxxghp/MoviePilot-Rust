@@ -42,6 +42,7 @@ pub(crate) struct MetaResult {
     pub(crate) resource_pix: Option<String>,
     pub(crate) resource_team: Option<String>,
     pub(crate) customization: Option<String>,
+    pub(crate) content_variant: Option<String>,
     pub(crate) web_source: Option<String>,
     pub(crate) video_encode: Option<String>,
     pub(crate) video_bit: Option<String>,

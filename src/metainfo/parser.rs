@@ -5,6 +5,7 @@ use super::model::{
 use super::options::ParseOptions;
 use super::patterns::*;
 use super::regex::Regex;
+use super::variant::match_content_variant;
 use anitomy_pure::elements::Category;
 use anitomy_pure::Parser;
 use fancy_regex::Captures;
@@ -55,6 +56,7 @@ pub(crate) fn build_meta_info(
                     media_exts: options.media_exts.clone(),
                     release_group_regex: options.release_group_regex.clone(),
                     customization_regex: options.customization_regex.clone(),
+                    content_variant_rules: options.content_variant_rules.clone(),
                     streaming_platforms: options.streaming_platforms.clone(),
                 },
                 false,
@@ -501,6 +503,8 @@ fn parse_video(
     }
     meta.resource_team = match_release_group(&original_title, options.release_group_regex.as_ref());
     meta.customization = match_customization(&original_title, options.customization_regex.as_ref());
+    meta.content_variant =
+        match_content_variant(&original_title, options.content_variant_rules.as_ref());
     if meta.video_bit.is_none() {
         meta.video_bit = extract_video_bit(meta.video_encode.as_deref().unwrap_or_default());
     }
@@ -719,6 +723,8 @@ fn parse_anime(
         meta.resource_team = preferred_release_group;
         meta.customization =
             match_customization(&original_title, options.customization_regex.as_ref());
+        meta.content_variant =
+            match_content_variant(&original_title, options.content_variant_rules.as_ref());
         meta.video_encode = first_element(elements, Category::VideoTerm);
         if meta
             .video_encode
@@ -2373,6 +2379,7 @@ fn merge_meta(target: &mut MetaResult, source: &MetaResult) {
     fill_option(&mut target.resource_pix, &source.resource_pix);
     fill_option(&mut target.resource_team, &source.resource_team);
     fill_option(&mut target.customization, &source.customization);
+    fill_option(&mut target.content_variant, &source.content_variant);
     fill_option(&mut target.resource_effect, &source.resource_effect);
     fill_option(&mut target.web_source, &source.web_source);
     fill_option(&mut target.video_encode, &source.video_encode);
