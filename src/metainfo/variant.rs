@@ -72,7 +72,7 @@ static PHRASE_EN_VARIANT_RE: Lazy<LinearRegex> = Lazy::new(|| {
     .unwrap()
 });
 
-/// 高确定性中文衍生词，使用无捕获组的线性 `find()` 扫描（纯 ASCII 标题跳过该阶段）。
+/// 高确定性中文衍生词，使用无捕获组的线性 `find_iter()` 扫描（纯 ASCII 标题跳过该阶段）。
 static ZH_VARIANT_RE: Lazy<LinearRegex> = Lazy::new(|| {
     LinearRegexBuilder::new(concat!(
         r"特别加更|会员\s*Plus\s*版?|加更版?|",
@@ -83,6 +83,7 @@ static ZH_VARIANT_RE: Lazy<LinearRegex> = Lazy::new(|| {
         r"预热直播|",
         r"观演区|陪看|",
         r"福利篇|",
+        r"特辑|",
         r"花絮|番外|未播"
     ))
     .case_insensitive(true)
@@ -90,16 +91,21 @@ static ZH_VARIANT_RE: Lazy<LinearRegex> = Lazy::new(|| {
     .unwrap()
 });
 
-/// 避免将 HDR10 Plus、Dolby Digital Plus、Disney Plus 等流媒体或画质词误判为 Plus 变体。
+/// 避免将 HDR10 Plus、Dolby Digital Plus、Disney Plus、WOW Presents Plus 等误判为 Plus 变体。
 static PLUS_FALSE_PREFIX_RE: Lazy<LinearRegex> = Lazy::new(|| {
-    LinearRegexBuilder::new(
-        r"(?:HDR10|Digital|Disney|Apple[\s._\-]?TV|Paramount|Discovery|AMC|MGM|ESPN|MAX)$",
-    )
+    LinearRegexBuilder::new(concat!(
+        r"(?:HDR10|Digital|Disney|Apple[\s._\-]?TV|Paramount|Discovery|AMC|MGM|ESPN|MAX|",
+        r"Presents|Peacock|Bet|Starz|Canal|Crunchyroll|YouTube|Google|Prime)$"
+    ))
     .case_insensitive(true)
     .unicode(false)
     .build()
     .unwrap()
 });
+
+/// 避免将剧集压制说明中的「去头尾广告纯享版 / 去广告纯享版」误判为综艺纯享衍生。
+static PURE_FALSE_PREFIX_RE: Lazy<LinearRegex> =
+    Lazy::new(|| LinearRegex::new(r"(?:广告|头尾|片尾|片头|无广)$").unwrap());
 
 const ZH_CANONICAL_MAP: &[(&str, &str)] = &[
     ("加更", "Plus"),
@@ -114,6 +120,7 @@ const ZH_CANONICAL_MAP: &[(&str, &str)] = &[
     ("观演区", "ViewingRoom"),
     ("陪看", "ViewingRoom"),
     ("福利篇", "Benefit"),
+    ("特辑", "Special"),
     ("花絮", "Extra"),
     ("番外", "Extra"),
     ("未播", "Extra"),
@@ -265,6 +272,17 @@ fn is_false_plus_match(text: &str, match_start: usize, canonical: &str) -> bool 
     !prefix.is_empty() && PLUS_FALSE_PREFIX_RE.is_match(prefix)
 }
 
+/// 过滤剧集压制说明中的「去头尾广告纯享版 / 去广告纯享版」误匹配。
+fn is_false_pure_match(text: &str, match_start: usize, canonical: &str) -> bool {
+    if canonical != "Pure" {
+        return false;
+    }
+    let prefix = text[..match_start].trim_end_matches([
+        ' ', '.', '_', '-', '[', ']', '(', ')', '【', '】', '（', '）',
+    ]);
+    !prefix.is_empty() && PURE_FALSE_PREFIX_RE.is_match(prefix)
+}
+
 /// 识别标题或文件名中的独立内容变体标识；正片返回 None。
 pub(super) fn match_content_variant(
     title: &str,
@@ -319,10 +337,13 @@ pub(super) fn match_content_variant(
         }
     }
 
-    // 3. 纯 ASCII 标题快速短路，跳过中文衍生词扫描；中文使用无捕获组的 `find()`。
+    // 3. 纯 ASCII 标题快速短路，跳过中文衍生词扫描；中文使用无捕获组的 `find_iter()`。
     if !text.is_ascii() {
-        if let Some(hit) = ZH_VARIANT_RE.find(text) {
-            return Some(canonicalize_zh_token(hit.as_str()));
+        for hit in ZH_VARIANT_RE.find_iter(text) {
+            let canonical = canonicalize_zh_token(hit.as_str());
+            if !is_false_pure_match(text, hit.start(), &canonical) {
+                return Some(canonical);
+            }
         }
     }
 
