@@ -1,6 +1,7 @@
 use crate::bindings::python::get_config_string_list;
 use crate::metainfo::{
     build_meta_info, build_meta_path, find_explicit_metainfo, MetaResult, ParseOptions,
+    ParseOptionsInput,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -83,26 +84,24 @@ pub(crate) fn parse_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<Arc
         .filter(|value| !value.is_empty())
         .unwrap_or_default();
     let customization_patterns = get_config_string_list(options, "customization")?;
+    let content_variant_rules = get_config_string_list(options, "content_variant_rules")?;
     let custom_words = get_config_string_list(options, "custom_words")?;
     let media_exts = get_config_string_list(options, "media_exts")?;
     let streaming_platforms = parse_streaming_platforms(options)?;
+    let input = ParseOptionsInput {
+        custom_words,
+        media_exts,
+        release_groups,
+        customization_patterns,
+        content_variant_rules,
+        streaming_platforms,
+    };
     if let Some(cache_key) = cache_key {
-        Ok(ParseOptions::cached_by_external_key(
-            cache_key,
-            custom_words,
-            media_exts,
-            release_groups,
-            customization_patterns,
-            streaming_platforms,
+        Ok(ParseOptions::cached_by_external_key_from_input(
+            cache_key, input,
         ))
     } else {
-        Ok(ParseOptions::cached(
-            custom_words,
-            media_exts,
-            release_groups,
-            customization_patterns,
-            streaming_platforms,
-        ))
+        Ok(ParseOptions::cached_from_input(input))
     }
 }
 
@@ -167,6 +166,7 @@ fn meta_to_py(py: Python<'_>, meta: &MetaResult) -> PyResult<Py<PyAny>> {
     dict.set_item("resource_pix", &meta.resource_pix)?;
     dict.set_item("resource_team", &meta.resource_team)?;
     dict.set_item("customization", &meta.customization)?;
+    dict.set_item("content_variant", &meta.content_variant)?;
     dict.set_item("web_source", &meta.web_source)?;
     dict.set_item("video_encode", &meta.video_encode)?;
     dict.set_item("video_bit", &meta.video_bit)?;
