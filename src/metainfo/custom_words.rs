@@ -1,15 +1,30 @@
 use super::parser::{cn_number_to_i64, i64_to_cn_number, is_chinese_char};
 use super::patterns::LEADING_ZERO_RE;
 use super::regex::Regex;
-use fancy_regex::Captures;
+use fancy_regex::{Captures, Expr};
 use once_cell::sync::Lazy;
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+/// 预检字面量的最短长度，过短的片段几乎总会出现，预检收益不足。
+const MIN_PREFILTER_LITERAL_CHARS: usize = 2;
+
+/// 替换类规则命中所必需的字面量集合：标题中一个都不出现时正则必然不命中。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LiteralPrefilter {
+    /// 任一出现即可能命中的字面量；忽略大小写时已按预检口径折叠。
+    needles: Vec<String>,
+    /// 是否需要在折叠后的标题上比较。
+    casei: bool,
+}
 
 /// 随解析选项保存整份词表的规则与正则，避免逐条 LRU 淘汰导致循环重编译。
 #[derive(Default)]
 pub(super) struct PreparedWords {
     rules: Vec<(String, String, Vec<String>)>,
     regexes: HashMap<String, Option<Regex>>,
+    /// 按替换正则文本缓存的字面量预检；无法安全推导时不存在条目，规则始终执行正则。
+    prefilters: HashMap<String, LiteralPrefilter>,
 }
 
 impl PreparedWords {
@@ -38,6 +53,13 @@ impl PreparedWords {
                     .entry(pattern.clone())
                     .or_insert_with(|| Regex::new(&pattern).ok());
             }
+            // 仅替换/屏蔽阶段可预检；集数偏移的定位正则沿用原逻辑。
+            if word_type != "offset" && !prepared.prefilters.contains_key(&params[0]) {
+                let compiled = matches!(prepared.regexes.get(&params[0]), Some(Some(_)));
+                if let Some(filter) = compiled.then(|| literal_prefilter(&params[0])).flatten() {
+                    prepared.prefilters.insert(params[0].clone(), filter);
+                }
+            }
             prepared.rules.push((word.clone(), word_type, params));
         }
         prepared
@@ -46,6 +68,150 @@ impl PreparedWords {
     /// 借用词表持有的编译结果，解析期间无需全局锁或 LRU 顺序更新。
     fn regex(&self, pattern: &str) -> Option<&Regex> {
         self.regexes.get(pattern)?.as_ref()
+    }
+
+    /// 判断替换正则是否可能命中当前标题；必需字面量全部缺失时返回 false。
+    fn may_match(&self, pattern: &str, title: &str, folded: &mut Option<String>) -> bool {
+        let Some(filter) = self.prefilters.get(pattern) else {
+            return true;
+        };
+        let haystack = if filter.casei {
+            folded
+                .get_or_insert_with(|| fold_for_prefilter(title))
+                .as_str()
+        } else {
+            title
+        };
+        filter
+            .needles
+            .iter()
+            .any(|needle| haystack.contains(needle.as_str()))
+    }
+}
+
+/// 按预检口径折叠大小写：特殊字符先映射到 ASCII 再转小写，覆盖忽略大小写时能匹配到 ASCII 字母的全部情形。
+fn fold_for_prefilter(text: &str) -> String {
+    let mut folded = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\u{017f}' => folded.push('s'),
+            '\u{212a}' => folded.push('k'),
+            '\u{0131}' | '\u{0130}' => folded.push('i'),
+            _ => folded.extend(ch.to_lowercase()),
+        }
+    }
+    folded
+}
+
+/// 忽略大小写时只接受 ASCII 或无大小写区分的字符，避免 Unicode 折叠差异导致误跳过。
+fn prefilter_char_allowed(ch: char, casei: bool) -> bool {
+    !casei || ch.is_ascii() || (!ch.is_lowercase() && !ch.is_uppercase())
+}
+
+/// 用执行引擎自身的解析树推导必需字面量，保证预检与实际匹配语义一致。
+fn literal_prefilter(pattern: &str) -> Option<LiteralPrefilter> {
+    let tree = Expr::parse_tree(pattern).ok()?;
+    let mut casei = false;
+    let needles = required_literals(&tree.expr, &mut casei)?;
+    let needles = if casei {
+        let mut folded: Vec<String> = Vec::with_capacity(needles.len());
+        for needle in needles {
+            let value = fold_for_prefilter(&needle);
+            if !folded.contains(&value) {
+                folded.push(value);
+            }
+        }
+        folded
+    } else {
+        needles
+    };
+    Some(LiteralPrefilter { needles, casei })
+}
+
+/// 在一段表达式中选出最有区分度的必需字面量：连续字面量取单值，分支取各分支的并集。
+fn required_literals(expr: &Expr, casei: &mut bool) -> Option<Vec<String>> {
+    let mut candidates: Vec<(Vec<String>, bool)> = Vec::new();
+    let mut run = String::new();
+    let mut run_casei = false;
+    collect_required(expr, &mut candidates, &mut run, &mut run_casei);
+    flush_run(&mut candidates, &mut run, &mut run_casei);
+    let (needles, needles_casei) = candidates
+        .into_iter()
+        .filter(|(items, _)| {
+            items
+                .iter()
+                .all(|item| item.chars().count() >= MIN_PREFILTER_LITERAL_CHARS)
+        })
+        .max_by_key(|(items, _)| {
+            let shortest = items.iter().map(|item| item.chars().count()).min();
+            (shortest.unwrap_or(0), std::cmp::Reverse(items.len()))
+        })?;
+    *casei |= needles_casei;
+    Some(needles)
+}
+
+/// 结束当前连续字面量片段并记为候选。
+fn flush_run(candidates: &mut Vec<(Vec<String>, bool)>, run: &mut String, run_casei: &mut bool) {
+    if !run.is_empty() {
+        candidates.push((vec![std::mem::take(run)], *run_casei));
+    }
+    *run_casei = false;
+}
+
+/// 深度优先收集必需字面量候选；不认识或可为空的节点只切断连续片段，从不产生误判。
+fn collect_required(
+    expr: &Expr,
+    candidates: &mut Vec<(Vec<String>, bool)>,
+    run: &mut String,
+    run_casei: &mut bool,
+) {
+    match expr {
+        Expr::Literal { val, casei } => {
+            for ch in val.chars() {
+                if prefilter_char_allowed(ch, *casei) {
+                    run.push(ch);
+                    *run_casei |= *casei;
+                } else {
+                    flush_run(candidates, run, run_casei);
+                }
+            }
+        }
+        // 零宽断言不消耗字符，两侧字面量在文本中仍然相邻。
+        Expr::Assertion(_) => {}
+        Expr::Concat(items) => {
+            for item in items {
+                collect_required(item, candidates, run, run_casei);
+            }
+        }
+        Expr::Group(inner) => collect_required(inner, candidates, run, run_casei),
+        Expr::Alt(alternatives) => {
+            flush_run(candidates, run, run_casei);
+            let mut merged: Vec<String> = Vec::new();
+            let mut merged_casei = false;
+            for alternative in alternatives {
+                let mut alt_casei = false;
+                let Some(items) = required_literals(alternative, &mut alt_casei) else {
+                    return;
+                };
+                merged_casei |= alt_casei;
+                for item in items {
+                    if !merged.contains(&item) {
+                        merged.push(item);
+                    }
+                }
+            }
+            if !merged.is_empty() {
+                candidates.push((merged, merged_casei));
+            }
+        }
+        Expr::Repeat { child, lo, .. } if *lo >= 1 => {
+            flush_run(candidates, run, run_casei);
+            let mut child_casei = false;
+            if let Some(items) = required_literals(child, &mut child_casei) {
+                candidates.push((items, child_casei));
+            }
+        }
+        _ => flush_run(candidates, run, run_casei),
     }
 }
 
@@ -88,7 +254,14 @@ pub(super) fn prepare_words(
     let mut title = title.to_string();
     let mut subtitle = subtitle.map(str::to_string);
     let mut applied = Vec::new();
+    let mut folded: Option<String> = None;
     for (word, word_type, params) in &words.rules {
+        // 替换类规则的必需字面量都不在标题中时正则必然不命中，标题与命中状态均不变。
+        if word_type != "offset" && !words.may_match(&params[0], &title, &mut folded) {
+            continue;
+        }
+        // 实际执行过的规则都可能改写标题，折叠缓存随之失效。
+        folded = None;
         let mut state = false;
         match word_type.as_str() {
             "replace_and_offset" => {
@@ -199,7 +372,7 @@ fn replace_regex(
     }) else {
         return (title.to_string(), false);
     };
-    let state = matches!(result, std::borrow::Cow::Owned(_));
+    let state = matches!(result, Cow::Owned(_));
     (result.into_owned(), state)
 }
 
@@ -558,7 +731,7 @@ impl EpisodeOffsetParser<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{prepare_words, PreparedWords};
+    use super::{literal_prefilter, prepare_words, LiteralPrefilter, PreparedWords};
     use crate::metainfo::options::ParseOptions;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -601,6 +774,72 @@ mod tests {
         assert_eq!(prepare_words("A", None, &first).0, "C");
         assert_eq!(prepare_words("A", None, &second).0, "B");
         assert_eq!(prepare_words("A", None, &first).0, "C");
+    }
+
+    fn needles(pattern: &str) -> Option<(Vec<String>, bool)> {
+        literal_prefilter(pattern).map(|LiteralPrefilter { needles, casei }| (needles, casei))
+    }
+
+    /// 连续字面量取最长必需片段，整体分支取各分支并集，可为空的结构放弃预检。
+    #[test]
+    fn derives_required_literals_from_engine_parse_tree() {
+        assert_eq!(
+            needles(r"宇宙世紀余話\s*#?0?(\d{1,2})"),
+            Some((vec!["宇宙世紀余話".into()], false))
+        );
+        assert_eq!(
+            needles(r"(?i)(Gundam)[.\s_]+00(?=[.\s_]+S\d{1,2}E\d{1,3})"),
+            Some((vec!["gundam".into()], true))
+        );
+        assert_eq!(
+            needles(r"(?i)(?:药屋少女的呢喃|The[ ._-]*Apothecary[ ._-]*Diaries)"),
+            Some((vec!["药屋少女的呢喃".into(), "apothecary".into()], true))
+        );
+        assert_eq!(needles("a(b|)c"), None);
+        assert_eq!(needles(r"\d+"), None);
+        assert_eq!(needles("(?i)ß"), None);
+        assert_eq!(needles("x(?:ab)*yz"), Some((vec!["yz".into()], false)));
+    }
+
+    /// 带预检的执行结果与逐条执行完全一致，包括 Unicode 特殊大小写折叠与前序改写。
+    #[test]
+    fn prefilter_never_changes_results() {
+        let words: Vec<String> = vec![
+            r"(?i)(Gundam)[.\s_]+00(?=[.\s_]+S\d{1,2}E\d{1,3}) => \1 OO".into(),
+            "(?i)kis => KIS".into(),
+            "(?i)straight => STRAIGHT".into(),
+            "(?i)foo => BarBaz".into(),
+            "(?i)barbaz => 命中".into(),
+            r"(?i)(CHS|GB|SC)(&|_)(CHT|BIG5|TC) => 简繁".into(),
+            "1080p".into(),
+            "旧名 => 新名 && 第 <> 集 >> EP+1".into(),
+        ];
+        let filtered = PreparedWords::new(&words);
+        let mut plain = PreparedWords::new(&words);
+        plain.prefilters.clear();
+        assert!(!filtered.prefilters.is_empty());
+        let mut titles = vec![
+            "Gundam 00 S01E05 1080p".to_string(),
+            "GUNDAM.00.S02E01".into(),
+            "ſtraight xfoox CHS&CHT".into(),
+            "旧名 第02集".into(),
+            "nothing here".into(),
+        ];
+        for a in ['k', 'K', '\u{212a}'] {
+            for b in ['i', 'I', '\u{0131}', '\u{0130}'] {
+                for c in ['s', 'S', '\u{017f}'] {
+                    titles.push(format!("{a}{b}{c}"));
+                }
+            }
+        }
+        for title in &titles {
+            assert_eq!(
+                prepare_words(title, Some("第02集"), &filtered),
+                prepare_words(title, Some("第02集"), &plain),
+                "{title}"
+            );
+        }
+        assert_eq!(prepare_words("xfoox", None, &filtered).0, "x命中x");
     }
 
     /// 无效正则不会中断后续规则，重复正则只编译一次，集数偏移覆盖副标题。
