@@ -11,6 +11,7 @@ class TestContentVariant(unittest.TestCase):
     """验证标题与路径解析入口中的内容变体识别及误判防护。"""
 
     def test_builtin_variety_variants(self):
+        """内置规则应识别综艺变体，并排除片名、平台名与发布组的误判。"""
         cases = [
             ("奔跑吧.Keep.Running.S10E01.2026.2160p.WEB-DL.H265.DDP2.0-ADWeb.mkv", None),
             ("奔跑吧.加更.Keep.Running.S10E01.Plus.2026.2160p.WEB-DL.H265.DDP2.0-ADWeb.mkv", "Plus"),
@@ -50,6 +51,7 @@ class TestContentVariant(unittest.TestCase):
                 self.assertEqual(parsed["content_variant"], expected)
 
     def test_custom_content_variant_rules_and_path_merge(self):
+        """自定义规则安全忽略无效正则，路径解析保留识别出的内容变体。"""
         options = build_options()
         options["content_variant_rules"] = ["[invalid(", "万事屋 => House"]
         parsed = moviepilot_rust.parse_metainfo_fast(

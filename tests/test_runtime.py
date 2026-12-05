@@ -31,6 +31,7 @@ def test_free_threaded_import_and_concurrent_calls_keep_gil_disabled() -> None:
     options = build_options(custom_words=["#"])
 
     def parse(index: int) -> tuple[int, str]:
+        """在并发线程中解析独立标题并返回集号和分辨率。"""
         result = moviepilot_rust.parse_metainfo_fast(
             f"Movie.{index}.S01E{index % 24 + 1:02d}.2160p.WEB-DL.H265-GROUP",
             "",
