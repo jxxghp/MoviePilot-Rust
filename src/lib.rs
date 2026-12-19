@@ -1,4 +1,5 @@
 mod bindings;
+mod candidate;
 mod filter;
 mod indexer;
 mod metainfo;
@@ -18,6 +19,14 @@ fn is_available() -> bool {
 #[pymodule(gil_used = false)]
 fn moviepilot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(is_available, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        bindings::candidate::build_cache_candidate_index,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        bindings::candidate::load_cache_candidate_index,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(
         bindings::filter::parse_filter_rule_fast,
         m

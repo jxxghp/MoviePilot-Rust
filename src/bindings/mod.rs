@@ -1,3 +1,4 @@
+pub(crate) mod candidate;
 pub(crate) mod filter;
 pub(crate) mod indexer;
 pub(crate) mod jieba;
