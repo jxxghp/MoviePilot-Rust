@@ -85,3 +85,25 @@ class RssPublicEntryTest(TestCase):
                 }
             ],
         )
+
+    def test_rss_parser_extracts_explicit_extras(self):
+        """同步 RSS 显式副标题、标签容器和 Torznab 属性。"""
+        xml = """
+        <rss xmlns:torznab="http://torznab.com/schemas/2015/feed">
+          <channel>
+            <item>
+              <title>Clayface 2026</title>
+              <subtitle><![CDATA[泥面人 2026 简繁中字]]></subtitle>
+              <tags>官方,中字,国语</tags>
+              <labels><label>DIY</label><label>中字</label></labels>
+              <torznab:attr name="tag" value="特效" />
+              <link>https://example.com/details/1</link>
+            </item>
+          </channel>
+        </rss>
+        """
+
+        result = moviepilot_rust.parse_rss_items_fast(xml, 100)
+
+        self.assertEqual(result[0]["subtitle"], "泥面人 2026 简繁中字")
+        self.assertEqual(result[0]["labels"], ["官方", "中字", "国语", "DIY", "特效"])

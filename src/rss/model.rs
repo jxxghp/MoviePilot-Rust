@@ -10,6 +10,10 @@ pub(crate) struct RssItem {
     pub(crate) size: i64,
     pub(crate) pubdate: String,
     pub(crate) nickname: String,
+    pub(crate) subtitle: String,
+    pub(crate) labels: Vec<String>,
+    pub(crate) raw_labels: Vec<String>,
+    pub(crate) label_buffer: String,
 }
 
 #[derive(Debug)]
