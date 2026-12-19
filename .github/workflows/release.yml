@@ -356,6 +356,50 @@ jobs:
 
       - uses: astral-sh/setup-uv@v10.0.1
 
+      - name: Wait for PyPI wheel index propagation
+        env:
+          PACKAGE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          version = os.environ["PACKAGE_VERSION"]
+          url = f"https://pypi.org/pypi/moviepilot-rust/{version}/json"
+          for attempt in range(1, 31):
+              try:
+                  with urllib.request.urlopen(url, timeout=20) as response:
+                      payload = json.load(response)
+                  filenames = {
+                      item.get("filename", "")
+                      for item in payload.get("urls", [])
+                  }
+                  windows_wheels = sorted(
+                      filename for filename in filenames if "win_amd64.whl" in filename
+                  )
+                  if len(windows_wheels) >= 2:
+                      print(
+                          f"PyPI metadata is ready for {version}: "
+                          f"{', '.join(windows_wheels)}"
+                      )
+                      break
+                  print(
+                      f"PyPI metadata for {version} is incomplete on attempt "
+                      f"{attempt}/30, Windows wheels={windows_wheels}"
+                  )
+              except (OSError, urllib.error.URLError, json.JSONDecodeError) as error:
+                  print(f"PyPI metadata attempt {attempt}/30 failed: {error}")
+              if attempt == 30:
+                  raise SystemExit(
+                      f"PyPI wheel metadata for moviepilot-rust {version} "
+                      "did not become ready within 5 minutes"
+                  )
+              time.sleep(10)
+          PY
+
       - name: Update moviepilot-rust pin
         id: bump
         working-directory: moviepilot
