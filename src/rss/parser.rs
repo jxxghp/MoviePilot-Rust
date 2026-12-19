@@ -10,6 +10,9 @@ enum TextField {
     Link,
     Pubdate,
     Nickname,
+    Subtitle,
+    Label,
+    LabelContainer,
 }
 
 /// 使用 quick-xml 流式读取 RSS/Atom，避免 lxml XPath 对每个 item 的重复遍历。
@@ -85,6 +88,13 @@ pub(crate) fn parse_rss_items(xml_text: &str, max_items: usize) -> Result<Vec<Rs
                         .map(|(_, depth)| depth == item_depth)
                         .unwrap_or(false)
                     {
+                        if let Some((field, _)) = current_field {
+                            if matches!(field, TextField::Label | TextField::LabelContainer) {
+                                if let Some(item) = current_item.as_mut() {
+                                    finish_label_buffer(item);
+                                }
+                            }
+                        }
                         current_field = None;
                     }
                     item_depth = item_depth.saturating_sub(1);
@@ -109,6 +119,20 @@ fn handle_start_field(
     depth: usize,
     current_field: &mut Option<(TextField, usize)>,
 ) -> Result<(), RssError> {
+    if is_label_node(local)
+        && current_field
+            .map(|(field, _)| matches!(field, TextField::LabelContainer))
+            .unwrap_or(true)
+    {
+        item.label_buffer.clear();
+        *current_field = Some((TextField::Label, depth));
+        return Ok(());
+    }
+    if is_label_container(local) && current_field.is_none() {
+        item.label_buffer.clear();
+        *current_field = Some((TextField::LabelContainer, depth));
+        return Ok(());
+    }
     if local.eq_ignore_ascii_case(b"enclosure") {
         fill_enclosure(event, item)?;
         return Ok(());
@@ -139,6 +163,8 @@ fn handle_empty_field(
         fill_enclosure(event, item)?;
     } else if local.eq_ignore_ascii_case(b"link") {
         fill_link_from_href(event, item)?;
+    } else if local.eq_ignore_ascii_case(b"attr") {
+        fill_label_attribute(event, item)?;
     }
     Ok(())
 }
@@ -166,6 +192,11 @@ fn pick_text_field(local: &[u8], item: &RssItem) -> Option<TextField> {
     if local.eq_ignore_ascii_case(b"creator") && item.nickname.is_empty() {
         return Some(TextField::Nickname);
     }
+    if (local.eq_ignore_ascii_case(b"subtitle") || local.eq_ignore_ascii_case(b"small_descr"))
+        && item.subtitle.trim().is_empty()
+    {
+        return Some(TextField::Subtitle);
+    }
     None
 }
 
@@ -180,6 +211,8 @@ fn append_text_field(item: &mut RssItem, field: TextField, text: &str) {
         TextField::Link => item.link.push_str(text),
         TextField::Pubdate => item.pubdate.push_str(text),
         TextField::Nickname => item.nickname.push_str(text),
+        TextField::Subtitle => item.subtitle.push_str(text),
+        TextField::Label | TextField::LabelContainer => item.label_buffer.push_str(text),
     }
 }
 
@@ -234,6 +267,92 @@ fn fill_link_from_href(event: &BytesStart<'_>, item: &mut RssItem) -> Result<(),
     Ok(())
 }
 
+/// 将 Torznab/Newznab 标签属性保存到当前条目的标签候选列表。
+fn fill_label_attribute(event: &BytesStart<'_>, item: &mut RssItem) -> Result<(), RssError> {
+    let name = attr_value(event, b"name")?
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(name.as_str(), "tag" | "tags" | "label" | "labels") {
+        return Ok(());
+    }
+    if let Some(value) = attr_value(event, b"value")? {
+        item.raw_labels.push(value);
+    }
+    Ok(())
+}
+
+/// 判断节点是否是单个标签文本节点。
+fn is_label_node(local: &[u8]) -> bool {
+    local.eq_ignore_ascii_case(b"tag") || local.eq_ignore_ascii_case(b"label")
+}
+
+/// 判断节点是否是可以包含多个标签的容器节点。
+fn is_label_container(local: &[u8]) -> bool {
+    local.eq_ignore_ascii_case(b"tags") || local.eq_ignore_ascii_case(b"labels")
+}
+
+/// 结束标签文本收集并保存非空原始值。
+fn finish_label_buffer(item: &mut RssItem) {
+    let value = item.label_buffer.trim();
+    if !value.is_empty() {
+        item.raw_labels.push(value.to_string());
+    }
+    item.label_buffer.clear();
+}
+
+/// 清洗简短 XML/HTML 文本，并限制字符长度以避免把详情页写入缓存。
+fn clean_short_text(raw: &str, max_chars: usize) -> String {
+    let mut plain = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for character in raw.chars() {
+        match character {
+            '<' => {
+                in_tag = true;
+                if !plain.ends_with(' ') {
+                    plain.push(' ');
+                }
+            }
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => plain.push(character),
+            _ => {}
+        }
+    }
+    let unescaped = plain
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    let collapsed = unescaped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > max_chars {
+        String::new()
+    } else {
+        collapsed
+    }
+}
+
+/// 规范化标签文本，保持 Python RSS 路径的分隔符、长度和去重语义。
+fn normalize_labels(raw_values: &[String]) -> Vec<String> {
+    let mut labels = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in raw_values {
+        let cleaned = clean_short_text(raw, 1024);
+        for part in cleaned.split([',', '，', '、', ';', '；', '|', '/']) {
+            let token = part.trim().trim_matches(|character| {
+                matches!(character, '[' | ']' | '【' | '】' | '(' | ')' | '（' | '）')
+            });
+            if token.is_empty() || token.chars().count() > 24 {
+                continue;
+            }
+            let key = token.to_lowercase();
+            if seen.insert(key) {
+                labels.push(token.to_string());
+            }
+        }
+    }
+    labels
+}
+
 /// 读取并反转义指定属性值。
 fn attr_value(event: &BytesStart<'_>, name: &[u8]) -> Result<Option<String>, RssError> {
     for attr in event.attributes().with_checks(false) {
@@ -256,6 +375,8 @@ fn finalize_item(mut item: RssItem) -> Option<RssItem> {
     item.enclosure = item.enclosure.trim().to_string();
     item.pubdate = item.pubdate.trim().to_string();
     item.nickname = item.nickname.trim().to_string();
+    item.subtitle = clean_short_text(&item.subtitle, 200);
+    item.labels = normalize_labels(&item.raw_labels);
 
     if item.title.is_empty() {
         return None;
@@ -389,5 +510,25 @@ mod tests {
             assert_eq!(items[0].enclosure, "https://example.com/download/1.torrent");
             assert_eq!(items[0].size, 1234);
         }
+    }
+
+    /// 验证流式解析一次提取副标题、标签容器和 Torznab 标签属性。
+    #[test]
+    fn parses_explicit_rss_extras_without_second_tree() {
+        let xml = r#"<rss xmlns:torznab="http://torznab.com/schemas/2015/feed"><channel>
+            <item>
+                <title>Clayface</title>
+                <subtitle><![CDATA[泥面人 2026 简繁中字]]></subtitle>
+                <tags>官方,中字,国语</tags>
+                <labels><label>DIY</label><label>中字</label></labels>
+                <torznab:attr name="tag" value="特效" />
+                <link>https://example.com/1</link>
+            </item>
+        </channel></rss>"#;
+        let items = parse_rss_items(xml, 10).expect("valid rss");
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].subtitle, "泥面人 2026 简繁中字");
+        assert_eq!(items[0].labels, ["官方", "中字", "国语", "DIY", "特效"]);
     }
 }

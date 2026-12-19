@@ -13,6 +13,26 @@ pub(crate) fn parse_rss_items_fast(
     xml_text: &str,
     max_items: usize,
 ) -> PyResult<Option<Py<PyAny>>> {
+    parse_rss_items_fast_impl(py, xml_text, max_items)
+}
+
+/// 解析 RSS/Atom 文本并返回包含显式副标题和标签的条目字典。
+#[pyfunction]
+#[pyo3(signature = (xml_text, max_items=1000))]
+pub(crate) fn parse_rss_items_with_extras_fast(
+    py: Python<'_>,
+    xml_text: &str,
+    max_items: usize,
+) -> PyResult<Option<Py<PyAny>>> {
+    parse_rss_items_fast_impl(py, xml_text, max_items)
+}
+
+/// 执行 Rust RSS 解析并转换为 Python 兼容对象。
+fn parse_rss_items_fast_impl(
+    py: Python<'_>,
+    xml_text: &str,
+    max_items: usize,
+) -> PyResult<Option<Py<PyAny>>> {
     let parsed = py
         .detach(|| parse_rss_items(xml_text, max_items))
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
@@ -67,6 +87,16 @@ fn item_to_py(
     }
     if !item.nickname.is_empty() {
         dict.set_item("nickname", &item.nickname)?;
+    }
+    if !item.subtitle.is_empty() {
+        dict.set_item("subtitle", &item.subtitle)?;
+    }
+    if !item.labels.is_empty() {
+        let labels = PyList::empty(py);
+        for label in &item.labels {
+            labels.append(label)?;
+        }
+        dict.set_item("labels", labels)?;
     }
     Ok(dict.into())
 }
