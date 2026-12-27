@@ -783,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "moviepilot-rust"
-version = "0.3.19"
+version = "0.3.20"
 dependencies = [
  "anitomy-pure",
  "chrono",
