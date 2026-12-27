@@ -30,7 +30,7 @@ enum TraceEvent {
     IncludeMissing { includes: Vec<String> },
     ExcludeMatched { exclude: String },
     SizeMismatch { size_range: String },
-    SeedersMismatch { seeders: i64 },
+    SeedersMismatch { rule: String, below: bool },
     DownloadFactorMismatch { download_factor: f64 },
     PublishTimeBelow { min_minutes: f64 },
     PublishTimeRangeMismatch { min_minutes: f64, max_minutes: f64 },
@@ -112,10 +112,11 @@ impl FilterTrace {
                     size_range
                 )
             }
-            TraceEvent::SeedersMismatch { seeders } => {
+            TraceEvent::SeedersMismatch { rule, below } => {
+                let direction = if below { "低于" } else { "高于" };
                 format!(
-                    "种子 {} - {} 做种人数 {} 小于 {}",
-                    torrent.site_name, torrent.title, torrent.seeders, seeders
+                    "种子 {} - {} 做种人数 {} {direction}规则 {rule}",
+                    torrent.site_name, torrent.title, torrent.seeders
                 )
             }
             TraceEvent::DownloadFactorMismatch { download_factor } => {
@@ -372,10 +373,18 @@ fn match_rule(
             return Ok(false);
         }
     }
-    if let Some(seeders) = rule.seeders {
-        if torrent.seeders < seeders {
+    if let Some(seeders) = &rule.seeders {
+        let (minimum, maximum) = parse_seeders(seeders)?;
+        let below = torrent.seeders < minimum;
+        if below || maximum.is_some_and(|max| torrent.seeders > max) {
             if let Some(trace) = trace.as_mut() {
-                trace.push(torrent, TraceEvent::SeedersMismatch { seeders });
+                trace.push(
+                    torrent,
+                    TraceEvent::SeedersMismatch {
+                        rule: seeders.clone(),
+                        below,
+                    },
+                );
             }
             return Ok(false);
         }
@@ -491,7 +500,37 @@ fn parse_size_range(size_range: &str) -> FilterResult<SizeRange> {
             parse_f64(value.trim(), "大小范围")? * SIZE_UNIT,
         ));
     }
+    if size_range.splitn(2, '.').all(is_digits) {
+        return Ok(SizeRange::Gte(
+            parse_f64(size_range, "大小范围")? * SIZE_UNIT,
+        ));
+    }
     Ok(SizeRange::Unknown)
+}
+
+fn is_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// 解析做种人数下限或非负整数闭区间。
+fn parse_seeders(value: &str) -> FilterResult<(i64, Option<i64>)> {
+    let parse_bound = |text: &str| {
+        let text = text.trim();
+        if !is_digits(text) {
+            return Err(FilterError::new("做种人数须为非负整数下限或闭区间"));
+        }
+        text.parse::<i64>()
+            .map_err(|_| FilterError::new("做种人数超出范围"))
+    };
+    let Some((left, right)) = value.split_once('-') else {
+        return Ok((parse_bound(value)?, None));
+    };
+    let minimum = parse_bound(left)?;
+    let maximum = parse_bound(right)?;
+    if minimum > maximum {
+        return Err(FilterError::new("做种人数范围起点不能大于终点"));
+    }
+    Ok((minimum, Some(maximum)))
 }
 
 /// 返回发布时间规则不匹配原因，供调试日志复用。

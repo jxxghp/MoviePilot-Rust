@@ -138,6 +138,60 @@ class FilterPublicEntryTest(TestCase):
 
         self.assertEqual(result, [(0, 100)])
 
+    def test_seeders_lower_bound_and_closed_range(self):
+        """同步 MoviePilot 的人数边界，保留数字和字符串两种旧下限。"""
+        groups = [{"rule_string": "SEED"}]
+        for rule, counts, kept in [
+            ("1-10", [0, 1, 5, 10, 11], [1, 2, 3]),
+            ("0-0", [0, 1, 5], [0]),
+            (" 10 - 10 ", [9, 10, 11], [1]),
+            (5, [4, 5, 10], [1, 2]),
+            ("5", [4, 5, 10], [1, 2]),
+        ]:
+            with self.subTest(rule=rule):
+                torrents = [_torrent(title="Movie", seeders=count) for count in counts]
+                result = moviepilot_rust.filter_torrents_fast(groups, torrents, {"SEED": {"seeders": rule}})
+                self.assertEqual(result, [(index, 100) for index in kept])
+
+    def test_seeders_trace_distinguishes_both_sides_of_range(self):
+        """调试日志区分人数不足和超过上限，并保留原始区间文本。"""
+        groups = [{"rule_string": "SEED"}]
+        torrents = [_torrent(site_name="Alpha", title="Movie", seeders=count) for count in (0, 1, 10, 11)]
+        rules = {"SEED": {"seeders": "1 - 10"}}
+
+        result, traces = moviepilot_rust.filter_torrents_with_trace_fast(groups, torrents, rules)
+
+        self.assertEqual(result, [(1, 100), (2, 100)])
+        self.assertIn("种子 Alpha - Movie 做种人数 0 低于规则 1 - 10", traces)
+        self.assertIn("种子 Alpha - Movie 做种人数 11 高于规则 1 - 10", traces)
+
+    def test_invalid_seeders_only_raise_when_evaluated(self):
+        """无效区间在实际执行时才报错，避免影响未使用的优先级。"""
+        torrents = [_torrent(title="Movie", seeders=5)]
+        rules = {"KEEP": {"seeders": 5}, "BAD": {"seeders": "10-1"}}
+        result = moviepilot_rust.filter_torrents_fast([{"rule_string": "KEEP > BAD"}], torrents, rules)
+        self.assertEqual(result, [(0, 100)])
+        with self.assertRaisesRegex(ValueError, "做种人数"):
+            moviepilot_rust.filter_torrents_fast([{"rule_string": "BAD"}], torrents, rules)
+
+    def test_size_rules_use_inclusive_mib_per_episode(self):
+        """单值和比较规则均包含端点，合集按单集平均字节数匹配。"""
+        groups = [{"rule_string": "SIZE"}]
+        mib = 1024 * 1024
+        for rule, sizes, kept in [
+            ("500", [499, 500, 501], [1, 2]),
+            (" 500.5 ", [500, 500.5, 501], [1, 2]),
+            ("100 - 400", [99, 100, 400, 401], [1, 2]),
+            (">500", [499, 500, 501], [1, 2]),
+            ("<500", [499, 500, 501], [0, 1]),
+            ("5e2", [499, 500, 501], []),
+        ]:
+            with self.subTest(rule=rule):
+                torrents = [_torrent(title="Show S01E01-E02 1080p", size=int(size * 2 * mib)) for size in sizes]
+                rules = {"SIZE": {"size_range": rule}}
+                result = moviepilot_rust.filter_torrents_fast(groups, torrents, rules)
+                self.assertEqual(result, [(index, 100) for index in kept])
+
     def test_filter_torrents_supports_full_rule_fields(self):
         """同步后端完整规则字段匹配 Rust 入口的用例。"""
         groups = [{"name": "test", "rule_string": "TMDB & LABEL & SIZE & SEED & PUB & SITE"}]

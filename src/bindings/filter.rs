@@ -1,8 +1,7 @@
 use crate::bindings::metainfo::parse_options;
 use crate::bindings::python::{
-    get_optional_f64, get_optional_i64, get_optional_nonempty_string, get_string_list,
-    object_optional_f64, object_optional_i64, object_optional_string, object_string_list,
-    py_any_to_string_list,
+    get_optional_f64, get_optional_nonempty_string, get_string_list, object_optional_f64,
+    object_optional_i64, object_optional_string, object_string_list, py_any_to_string_list,
 };
 use crate::filter::{
     filter_torrents, parse_filter_rule, FilterGroup, MediaSnapshot, RuleExpr, RuleMatcher,
@@ -152,7 +151,7 @@ fn parse_rule_spec(rule: &Bound<'_, PyDict>) -> PyResult<RuleSpec> {
         includes: get_string_list(rule, "include")?,
         excludes: get_string_list(rule, "exclude")?,
         size_range: get_optional_nonempty_string(rule, "size_range")?,
-        seeders: get_optional_i64(rule, "seeders")?,
+        seeders: get_optional_nonempty_string(rule, "seeders")?,
         download_factor: get_optional_f64(rule, "downloadvolumefactor")?,
         publish_time: get_optional_nonempty_string(rule, "publish_time")?,
         match_fields: get_string_list(rule, "match")?,
