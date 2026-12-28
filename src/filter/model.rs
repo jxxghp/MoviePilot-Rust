@@ -18,7 +18,7 @@ pub(crate) struct RuleSpec {
     pub(crate) includes: Vec<String>,
     pub(crate) excludes: Vec<String>,
     pub(crate) size_range: Option<String>,
-    pub(crate) seeders: Option<i64>,
+    pub(crate) seeders: Option<String>,
     pub(crate) download_factor: Option<f64>,
     pub(crate) publish_time: Option<String>,
     pub(crate) match_fields: Vec<String>,
