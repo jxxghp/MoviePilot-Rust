@@ -27,12 +27,14 @@ pub(crate) struct FilterLevel {
     pub(crate) checks: Vec<(String, &'static str)>,
 }
 
+/// 同一批种子共用的规则、媒体信息和标题解析选项。
 struct FilterContext<'a> {
     matcher: &'a RuleMatcher,
     media: &'a MediaSnapshot,
     metainfo_options: &'a ParseOptions,
 }
 
+/// 按调用方需求收集调试日志或当前档位的原子判断明细。
 enum FilterTrace<'a> {
     Messages(&'a mut Vec<String>),
     Checks {
@@ -41,6 +43,7 @@ enum FilterTrace<'a> {
     },
 }
 
+/// 记录过滤判断及其上下文，供日志和逐档诊断共用。
 enum TraceEvent {
     RuleMissing { rule_name: String },
     TmdbMatched { rule_name: String },
@@ -102,8 +105,8 @@ impl FilterTrace<'_> {
                     TraceEvent::IncludeMissing { .. } => "未命中包含条件",
                     TraceEvent::ExcludeMatched { .. } => "命中排除条件",
                     TraceEvent::SizeMismatch { .. } => "单集大小不在允许范围内",
-                    // 当前只支持下限，穷举字段以便增加上限时同步区分失败方向。
-                    TraceEvent::SeedersMismatch { seeders: _ } => "做种人数不足",
+                    TraceEvent::SeedersMismatch { below: true, .. } => "做种人数不足",
+                    TraceEvent::SeedersMismatch { below: false, .. } => "做种人数超过上限",
                     TraceEvent::DownloadFactorMismatch { .. } => "下载计费倍率不符",
                     TraceEvent::PublishTimeBelow { .. } => "发布时长不足",
                     TraceEvent::PublishTimeRangeMismatch { .. } => "发布时长不在允许范围内",
@@ -536,6 +539,7 @@ fn match_size(
     }
 }
 
+/// 按字节表示单集大小限制，无法识别的规则不匹配任何资源。
 enum SizeRange {
     Between(f64, f64),
     Gte(f64),
@@ -570,6 +574,7 @@ fn parse_size_range(size_range: &str) -> FilterResult<SizeRange> {
     Ok(SizeRange::Unknown)
 }
 
+/// 校验人数或大小规则中的非空 ASCII 数字段。
 fn is_digits(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }

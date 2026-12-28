@@ -206,7 +206,7 @@ class FilterPublicEntryTest(TestCase):
                 self.assertEqual(result, [(index, 100) for index in kept])
 
     def test_seeders_trace_distinguishes_both_sides_of_range(self):
-        """调试日志区分人数不足和超过上限，并保留原始区间文本。"""
+        """逐档诊断和调试日志区分人数不足和超过上限，区间两端均命中。"""
         groups = [{"rule_string": "SEED"}]
         torrents = [_torrent(site_name="Alpha", title="Movie", seeders=count) for count in (0, 1, 10, 11)]
         rules = {"SEED": {"seeders": "1 - 10"}}
@@ -216,6 +216,18 @@ class FilterPublicEntryTest(TestCase):
         self.assertEqual(result, [(1, 100), (2, 100)])
         self.assertIn("种子 Alpha - Movie 做种人数 0 低于规则 1 - 10", traces)
         self.assertIn("种子 Alpha - Movie 做种人数 11 高于规则 1 - 10", traces)
+
+        levels = []
+        self.assertEqual(moviepilot_rust.filter_torrents_fast(groups, torrents, rules, levels=levels), result)
+        self.assertEqual(
+            levels,
+            [
+                (0, 0, 1, False, [("SEED", "做种人数不足")]),
+                (1, 0, 1, True, [("SEED", "命中")]),
+                (2, 0, 1, True, [("SEED", "命中")]),
+                (3, 0, 1, False, [("SEED", "做种人数超过上限")]),
+            ],
+        )
 
     def test_invalid_seeders_only_raise_when_evaluated(self):
         """无效区间在实际执行时才报错，避免影响未使用的优先级。"""
