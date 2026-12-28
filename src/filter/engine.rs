@@ -11,7 +11,21 @@ static REGEX_CACHE: Lazy<Mutex<BoundedCache<String, FancyRegex>>> =
     Lazy::new(|| Mutex::new(BoundedCache::new(256)));
 const SIZE_UNIT: f64 = 1024.0 * 1024.0;
 
-type FilterOutput = (Vec<(usize, i64)>, Vec<String>);
+/// 普通过滤只返回命中索引和优先级，按需记录原有调试日志或实际执行的档位。
+pub(crate) enum FilterDiagnostics<'a> {
+    None,
+    Messages(&'a mut Vec<String>),
+    Levels(&'a mut Vec<FilterLevel>),
+}
+
+/// 资源和组保留输入下标，优先级从 1 开始，只记录短路前执行的原子判断。
+pub(crate) struct FilterLevel {
+    pub(crate) torrent_index: usize,
+    pub(crate) group_index: usize,
+    pub(crate) priority: usize,
+    pub(crate) matched: bool,
+    pub(crate) checks: Vec<(String, &'static str)>,
+}
 
 struct FilterContext<'a> {
     matcher: &'a RuleMatcher,
@@ -19,9 +33,12 @@ struct FilterContext<'a> {
     metainfo_options: &'a ParseOptions,
 }
 
-#[derive(Default)]
-struct FilterTrace {
-    messages: Vec<String>,
+enum FilterTrace<'a> {
+    Messages(&'a mut Vec<String>),
+    Checks {
+        checks: &'a mut Vec<(String, &'static str)>,
+        reason: Option<&'static str>,
+    },
 }
 
 enum TraceEvent {
@@ -38,20 +55,19 @@ enum TraceEvent {
     GroupMismatch { group_name: String },
 }
 
-/// 对纯 Rust 快照执行完整过滤，并返回索引优先级和可选追踪消息。
+/// 对纯 Rust 快照执行完整过滤，逐档明细和调试日志均来自本次求值。
 pub(crate) fn filter_torrents(
-    groups: &[FilterGroup],
+    groups: &[(usize, FilterGroup)],
     torrents: &[TorrentSnapshot],
     matcher: &RuleMatcher,
     media: &MediaSnapshot,
     metainfo_options: &Arc<ParseOptions>,
-    collect_trace: bool,
-) -> FilterResult<FilterOutput> {
+    mut diagnostics: FilterDiagnostics<'_>,
+) -> FilterResult<Vec<(usize, i64)>> {
     if groups.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Vec::new());
     }
     let mut results = Vec::new();
-    let mut traces = Vec::new();
     let mut parsed_rule_cache: HashMap<String, RuleExpr> = HashMap::new();
     let mut episode_count_cache: HashMap<String, i64> = HashMap::new();
     let context = FilterContext {
@@ -60,27 +76,43 @@ pub(crate) fn filter_torrents(
         metainfo_options,
     };
     for (index, torrent) in torrents.iter().enumerate() {
-        let mut trace = collect_trace.then(FilterTrace::default);
         if let Some(priority) = match_torrent(
+            index,
             torrent,
             groups,
             &context,
             &mut parsed_rule_cache,
             &mut episode_count_cache,
-            trace.as_mut(),
+            &mut diagnostics,
         )? {
             results.push((index, priority));
         }
-        if let Some(trace) = trace {
-            traces.extend(trace.messages);
-        }
     }
-    Ok((results, traces))
+    Ok(results)
 }
 
-impl FilterTrace {
-    /// 记录与 Python 旧过滤路径一致的调试日志文本。
+impl FilterTrace<'_> {
+    /// 逐档模式复用原子判断事件，按宿主多语言文案键记录原因，无需格式化调试日志。
     fn push(&mut self, torrent: &TorrentSnapshot, event: TraceEvent) {
+        let messages = match self {
+            Self::Checks { reason, .. } => {
+                *reason = Some(match event {
+                    TraceEvent::RuleMissing { .. } => "规则不存在",
+                    TraceEvent::TmdbMatched { .. } => "命中 TMDB 条件",
+                    TraceEvent::IncludeMissing { .. } => "未命中包含条件",
+                    TraceEvent::ExcludeMatched { .. } => "命中排除条件",
+                    TraceEvent::SizeMismatch { .. } => "单集大小不在允许范围内",
+                    // 当前只支持下限，穷举字段以便增加上限时同步区分失败方向。
+                    TraceEvent::SeedersMismatch { seeders: _ } => "做种人数不足",
+                    TraceEvent::DownloadFactorMismatch { .. } => "下载计费倍率不符",
+                    TraceEvent::PublishTimeBelow { .. } => "发布时长不足",
+                    TraceEvent::PublishTimeRangeMismatch { .. } => "发布时长不在允许范围内",
+                    TraceEvent::PriorityMatched { .. } | TraceEvent::GroupMismatch { .. } => return,
+                });
+                return;
+            }
+            Self::Messages(messages) => messages,
+        };
         let message = match event {
             TraceEvent::RuleMissing { rule_name } => format!("规则 {rule_name} 不存在"),
             TraceEvent::TmdbMatched { rule_name } => {
@@ -164,47 +196,67 @@ impl FilterTrace {
                 )
             }
         };
-        self.messages.push(message);
+        messages.push(message);
     }
 }
 
 /// 执行完整种子过滤并返回匹配优先级。
 fn match_torrent(
+    torrent_index: usize,
     torrent: &TorrentSnapshot,
-    groups: &[FilterGroup],
+    groups: &[(usize, FilterGroup)],
     context: &FilterContext<'_>,
     parsed_rule_cache: &mut HashMap<String, RuleExpr>,
     episode_count_cache: &mut HashMap<String, i64>,
-    mut trace: Option<&mut FilterTrace>,
+    diagnostics: &mut FilterDiagnostics<'_>,
 ) -> FilterResult<Option<i64>> {
     let mut last_priority = None;
-    for group in groups {
-        let mut priority = 100i64;
+    for (group_index, group) in groups {
         let mut matched_priority = None;
-        for level in &group.levels {
+        for (level_index, level) in group.levels.iter().enumerate() {
             let expr = parse_cached_expr(level, parsed_rule_cache)?;
-            if match_group(
+            let mut checks = Vec::new();
+            let mut trace = match diagnostics {
+                FilterDiagnostics::None => None,
+                FilterDiagnostics::Messages(messages) => Some(FilterTrace::Messages(messages)),
+                FilterDiagnostics::Levels(_) => Some(FilterTrace::Checks {
+                    checks: &mut checks,
+                    reason: None,
+                }),
+            };
+            let matched = match_group(
                 torrent,
                 expr,
                 context.matcher,
                 context.media,
                 context.metainfo_options,
                 episode_count_cache,
-                trace.as_deref_mut(),
-            )? {
+                trace.as_mut(),
+            )?;
+            if let FilterDiagnostics::Levels(levels) = diagnostics {
+                levels.push(FilterLevel {
+                    torrent_index,
+                    group_index: *group_index,
+                    priority: level_index + 1,
+                    matched,
+                    checks,
+                });
+            }
+            if matched {
+                let priority = 100 - level_index as i64;
                 matched_priority = Some(priority);
-                if let Some(trace) = trace.as_deref_mut() {
-                    trace.push(torrent, TraceEvent::PriorityMatched { priority });
+                if let FilterDiagnostics::Messages(messages) = diagnostics {
+                    FilterTrace::Messages(messages)
+                        .push(torrent, TraceEvent::PriorityMatched { priority });
                 }
                 break;
             }
-            priority -= 1;
         }
         match matched_priority {
             Some(priority) => last_priority = Some(priority),
             None => {
-                if let Some(trace) = trace.as_deref_mut() {
-                    trace.push(
+                if let FilterDiagnostics::Messages(messages) = diagnostics {
+                    FilterTrace::Messages(messages).push(
                         torrent,
                         TraceEvent::GroupMismatch {
                             group_name: effective_group_name(group),
@@ -238,18 +290,28 @@ fn match_group(
     media: &MediaSnapshot,
     metainfo_options: &ParseOptions,
     episode_count_cache: &mut HashMap<String, i64>,
-    mut trace: Option<&mut FilterTrace>,
+    mut trace: Option<&mut FilterTrace<'_>>,
 ) -> FilterResult<bool> {
     match expr {
-        RuleExpr::Name(name) => match_rule(
-            torrent,
-            name,
-            matcher,
-            media,
-            metainfo_options,
-            episode_count_cache,
-            trace,
-        ),
+        RuleExpr::Name(name) => {
+            let matched = match_rule(
+                torrent,
+                name,
+                matcher,
+                media,
+                metainfo_options,
+                episode_count_cache,
+                trace.as_deref_mut(),
+            )?;
+            if let Some(FilterTrace::Checks { checks, reason }) = trace {
+                // 普通命中不产生调试事件。每次取出后清空，避免上一个原子条件串入本次判断。
+                let reason = reason
+                    .take()
+                    .unwrap_or(if matched { "命中" } else { "未命中" });
+                checks.push((name.clone(), reason));
+            }
+            Ok(matched)
+        }
         RuleExpr::Not(inner) => Ok(!match_group(
             torrent,
             inner,
@@ -314,7 +376,7 @@ fn match_rule(
     media: &MediaSnapshot,
     metainfo_options: &ParseOptions,
     episode_count_cache: &mut HashMap<String, i64>,
-    mut trace: Option<&mut FilterTrace>,
+    mut trace: Option<&mut FilterTrace<'_>>,
 ) -> FilterResult<bool> {
     let Some(rule) = matcher.get(rule_name) else {
         if let Some(trace) = trace.as_mut() {
@@ -621,7 +683,10 @@ mod review_regression_tests {
     /// 真实过滤入口对分段完结合集按16集而不是末集编号26折算每集大小。
     #[test]
     fn filters_finished_subrange_by_actual_episode_count() {
-        let groups = vec![FilterGroup::new("review".into(), "SIZE".into()).expect("valid group")];
+        let groups = vec![(
+            0,
+            FilterGroup::new("review".into(), "SIZE".into()).expect("valid group"),
+        )];
         let rules = HashMap::from([(
             "SIZE".into(),
             RuleSpec {
@@ -646,9 +711,9 @@ mod review_regression_tests {
             &RuleMatcher::new(rules),
             &MediaSnapshot::new(false, HashMap::new()),
             &ParseOptions::empty(),
-            false,
+            FilterDiagnostics::None,
         )
         .expect("valid filter");
-        assert_eq!(output.0, vec![(0, 100)]);
+        assert_eq!(output, vec![(0, 100)]);
     }
 }

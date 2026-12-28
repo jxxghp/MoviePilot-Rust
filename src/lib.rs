@@ -32,6 +32,7 @@ fn moviepilot_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
     m.add_function(wrap_pyfunction!(bindings::filter::filter_torrents_fast, m)?)?;
+    m.add("SUPPORTS_FILTER_LEVELS", true)?;
     m.add_function(wrap_pyfunction!(
         bindings::filter::filter_torrents_with_trace_fast,
         m
