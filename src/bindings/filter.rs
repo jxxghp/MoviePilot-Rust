@@ -5,8 +5,8 @@ use crate::bindings::python::{
     py_any_to_string_list,
 };
 use crate::filter::{
-    filter_torrents, parse_filter_rule, FilterGroup, MediaSnapshot, RuleExpr, RuleMatcher,
-    RuleSpec, TorrentSnapshot,
+    filter_torrents, parse_filter_rule, FilterDiagnostics, FilterGroup, MediaSnapshot, RuleExpr,
+    RuleMatcher, RuleSpec, TorrentSnapshot,
 };
 use chrono::{Local, NaiveDateTime};
 use pyo3::exceptions::PyValueError;
@@ -14,9 +14,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PyString, PyTuple};
 use std::collections::{HashMap, HashSet};
 
-/// 批量过滤种子并返回原列表索引和优先级。
+/// 批量过滤种子并返回原列表索引和优先级。仅在传入 levels 时追加本轮实际执行的档位。
 #[pyfunction]
-#[pyo3(signature = (groups, torrent_list, rule_set, mediainfo=None, metainfo_options=None))]
+#[pyo3(signature = (groups, torrent_list, rule_set, mediainfo=None, metainfo_options=None, *, levels=None))]
 pub(crate) fn filter_torrents_fast(
     py: Python<'_>,
     groups: &Bound<'_, PyList>,
@@ -24,16 +24,39 @@ pub(crate) fn filter_torrents_fast(
     rule_set: &Bound<'_, PyDict>,
     mediainfo: Option<&Bound<'_, PyAny>>,
     metainfo_options: Option<&Bound<'_, PyDict>>,
+    levels: Option<&Bound<'_, PyList>>,
 ) -> PyResult<Py<PyAny>> {
-    let (results, _) = run_filter(
+    let mut details = Vec::new();
+    let diagnostics = if levels.is_some() {
+        FilterDiagnostics::Levels(&mut details)
+    } else {
+        FilterDiagnostics::None
+    };
+    let results = run_filter(
         py,
         groups,
         torrent_list,
         rule_set,
         mediainfo,
         metainfo_options,
-        false,
+        diagnostics,
     )?;
+    // 本批次成功后再写入，解析出错时宿主可以安全回退，且不会残留部分明细。
+    if let Some(levels) = levels {
+        let items = PyList::new(
+            py,
+            details.into_iter().map(|level| {
+                (
+                    level.torrent_index,
+                    level.group_index,
+                    level.priority,
+                    level.matched,
+                    level.checks,
+                )
+            }),
+        )?;
+        levels.call_method1("extend", (items,))?;
+    }
     Ok(results)
 }
 
@@ -48,15 +71,17 @@ pub(crate) fn filter_torrents_with_trace_fast(
     mediainfo: Option<&Bound<'_, PyAny>>,
     metainfo_options: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<Py<PyAny>> {
-    let (results, traces) = run_filter(
+    let mut messages = Vec::new();
+    let results = run_filter(
         py,
         groups,
         torrent_list,
         rule_set,
         mediainfo,
         metainfo_options,
-        true,
+        FilterDiagnostics::Messages(&mut messages),
     )?;
+    let traces = PyList::new(py, messages)?.into();
     Ok(PyTuple::new(py, [results, traces])?.into())
 }
 
@@ -71,7 +96,6 @@ pub(crate) fn parse_filter_rule_fast(py: Python<'_>, expression: &str) -> PyResu
 }
 
 /// 完成输入快照转换、纯 Rust 过滤和 Python 输出组装。
-#[allow(clippy::too_many_arguments)]
 fn run_filter(
     py: Python<'_>,
     groups: &Bound<'_, PyList>,
@@ -79,14 +103,14 @@ fn run_filter(
     rule_set: &Bound<'_, PyDict>,
     mediainfo: Option<&Bound<'_, PyAny>>,
     metainfo_options: Option<&Bound<'_, PyDict>>,
-    collect_trace: bool,
-) -> PyResult<(Py<PyAny>, Py<PyAny>)> {
+    diagnostics: FilterDiagnostics<'_>,
+) -> PyResult<Py<PyAny>> {
     let groups = parse_filter_groups(groups)?;
     let matcher = parse_rule_matcher(rule_set)?;
     let torrents = parse_torrents(torrent_list, matcher.match_fields())?;
     let media = parse_media_snapshot(mediainfo)?;
     let metainfo_options = parse_options(metainfo_options)?;
-    let (matches, messages) = py
+    let matches = py
         .detach(|| {
             filter_torrents(
                 &groups,
@@ -94,27 +118,22 @@ fn run_filter(
                 &matcher,
                 &media,
                 &metainfo_options,
-                collect_trace,
+                diagnostics,
             )
         })
         .map_err(|error| PyValueError::new_err(error.to_string()))?;
-    let results = PyList::empty(py);
-    for item in matches {
-        results.append(item)?;
-    }
-    let traces = PyList::new(py, messages)?;
-    Ok((results.into(), traces.into()))
+    Ok(PyList::new(py, matches)?.into())
 }
 
 /// 将 Python 规则组转换为纯 Rust 优先级组。
-fn parse_filter_groups(groups: &Bound<'_, PyList>) -> PyResult<Vec<FilterGroup>> {
+fn parse_filter_groups(groups: &Bound<'_, PyList>) -> PyResult<Vec<(usize, FilterGroup)>> {
     let mut result = Vec::new();
-    for item in groups.iter() {
+    for (group_index, item) in groups.iter().enumerate() {
         let dict = item.cast::<PyDict>()?;
         let name = get_optional_nonempty_string(dict, "name")?.unwrap_or_default();
         let rule_string = get_optional_nonempty_string(dict, "rule_string")?.unwrap_or_default();
         if let Some(group) = FilterGroup::new(name, rule_string) {
-            result.push(group);
+            result.push((group_index, group));
         }
     }
     Ok(result)

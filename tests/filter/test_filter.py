@@ -109,6 +109,58 @@ class FilterPublicEntryTest(TestCase):
         self.assertIn("种子 Gamma - Movie HDR BluRay 不包含任何项 ['DOVI']", traces)
         self.assertIn("种子 Gamma - Movie HDR BluRay  不匹配 test 过滤规则", traces)
 
+    def test_levels_follow_short_circuit_and_stop_on_first_rejected_group(self):
+        """仅追加实际执行的原子判断，保留原组下标以及被淘汰种子的档位。"""
+        groups = [
+            {"rule_string": "HDR & !BLU > DV"},
+            {"rule_string": ""},
+            {"rule_string": "FREE | SEED"},
+        ]
+        rules = {
+            "HDR": {"include": "HDR"},
+            "BLU": {"include": "BluRay"},
+            "DV": {"include": "DOVI"},
+            "FREE": {"downloadvolumefactor": 0},
+            "SEED": {"seeders": 1},
+        }
+        torrents = [
+            _torrent(title="Movie HDR BluRay"),
+            _torrent(title="Movie DOVI", downloadvolumefactor=0),
+            _torrent(title="Movie HDR", downloadvolumefactor=1),
+        ]
+        levels = ["previous"]
+        self.assertIs(moviepilot_rust.SUPPORTS_FILTER_LEVELS, True)
+        matched = moviepilot_rust.filter_torrents_fast(groups, torrents, rules, levels=levels)
+
+        self.assertEqual(matched, [(1, 100)])
+        self.assertEqual(matched, moviepilot_rust.filter_torrents_fast(groups, torrents, rules))
+        self.assertEqual(
+            levels,
+            [
+                "previous",
+                (0, 0, 1, False, [("HDR", "命中"), ("BLU", "命中")]),
+                (0, 0, 2, False, [("DV", "未命中包含条件")]),
+                (1, 0, 1, False, [("HDR", "未命中包含条件")]),
+                (1, 0, 2, True, [("DV", "命中")]),
+                (1, 2, 1, True, [("FREE", "命中")]),
+                (2, 0, 1, True, [("HDR", "命中"), ("BLU", "未命中包含条件")]),
+                (2, 2, 1, False, [("FREE", "下载计费倍率不符"), ("SEED", "做种人数不足")]),
+            ],
+        )
+
+    def test_levels_publish_only_after_successful_evaluation(self):
+        """命中时跳过低档错误规则，其他候选触发解析失败时不暴露部分明细。"""
+        groups = [{"rule_string": "KEEP > ("}]
+        rules = {"KEEP": {"include": "Movie"}}
+        torrents = [_torrent(title="Movie")]
+        levels = []
+        result = moviepilot_rust.filter_torrents_fast(groups, torrents, rules, levels=levels)
+        self.assertEqual(result, [(0, 100)])
+        torrents.append(_torrent(title="Show"))
+        with self.assertRaises(ValueError):
+            moviepilot_rust.filter_torrents_fast(groups, torrents, rules, levels=levels)
+        self.assertEqual(levels, [(0, 0, 1, True, [("KEEP", "命中")])])
+
     def test_filter_torrents_keeps_lazy_priority_level_parsing(self):
         """同步后端命中高优先级后不解析低优先级坏规则的用例。"""
         result = moviepilot_rust.filter_torrents_fast(
